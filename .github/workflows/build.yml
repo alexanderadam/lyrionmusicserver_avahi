@@ -1,0 +1,172 @@
+name: build
+
+# Daily check against Docker Hub for new upstream lyrionmusicserver tags.
+# For every upstream semver tag that is not yet on ghcr.io for this image,
+# build the wrapped image with that same version and push it under the same
+# tag. The newest version also gets the 'latest' tag.
+#
+# Triggers:
+#   - cron, daily
+#   - manual via workflow_dispatch (with optional version override)
+#   - push to main (rebuilds latest known versions when the wrapper itself
+#     changes)
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Force build for a specific upstream version (e.g. 9.1.1). Leave empty to scan.'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - 'Containerfile'
+      - 'entrypoint.sh'
+      - '.github/workflows/build.yml'
+
+env:
+  UPSTREAM_IMAGE: lmscommunity/lyrionmusicserver
+  TARGET_IMAGE: ghcr.io/${{ github.repository_owner }}/lyrionmusicserver_avahi
+
+jobs:
+  plan:
+    name: pick versions to build
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.pick.outputs.versions }}
+      latest:   ${{ steps.pick.outputs.latest }}
+    steps:
+      - name: list upstream tags from Docker Hub
+        run: |
+          set -euo pipefail
+          # Docker Hub paginates 100 per page. Two pages is enough for
+          # lyrionmusicserver, which has a few dozen tags.
+          : > tags.txt
+          for page in 1 2 3; do
+              PAGE=$(curl -fsSL \
+                "https://hub.docker.com/v2/repositories/${UPSTREAM_IMAGE}/tags/?page_size=100&page=${page}" \
+                || echo '{}')
+              echo "$PAGE" | jq -r '.results[]?.name' >> tags.txt || true
+              # if next is null we are done
+              if [ "$(echo "$PAGE" | jq -r '.next')" = "null" ]; then
+                  break
+              fi
+          done
+          # Keep only semver-looking tags, drop noise like latest, dev,
+          # arm64 suffixes, release candidates.
+          grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' tags.txt | sort -uV > upstream.txt
+          echo "found $(wc -l < upstream.txt) upstream semver tags"
+          cat upstream.txt
+
+      - name: list tags already on ghcr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          NAME: lyrionmusicserver_avahi
+        run: |
+          set -euo pipefail
+          # GitHub Packages API. The package may not exist yet on the first
+          # run, that is fine, treat as empty.
+          if ! gh api "/users/${OWNER}/packages/container/${NAME}/versions" --paginate \
+                  --jq '.[].metadata.container.tags[]?' > ours.txt 2>/dev/null; then
+              : > ours.txt
+          fi
+          sort -uV ours.txt -o ours.txt
+          echo "have $(wc -l < ours.txt) tags on ghcr"
+          cat ours.txt || true
+
+      - name: decide what to build
+        id: pick
+        env:
+          # workflow_dispatch input goes through env, never directly into a
+          # run script, to avoid shell injection through the input.
+          FORCED: ${{ inputs.version }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "$FORCED" ]; then
+              # Validate. Anything that is not semver is rejected.
+              if ! echo "$FORCED" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+                  echo "manual override is not semver: $FORCED" >&2
+                  exit 1
+              fi
+              echo "manual override: $FORCED"
+              jq -n --arg v "$FORCED" '[$v]' > todo.json
+              {
+                echo "versions=$(cat todo.json)"
+                echo "latest=$FORCED"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+          fi
+          # Versions that exist upstream but not yet on ghcr.
+          comm -23 upstream.txt ours.txt > todo.txt || true
+          # Also rebuild the newest upstream tag on every push to main so the
+          # wrapper changes ship even when upstream did not move.
+          if [ "$EVENT" = "push" ]; then
+              tail -n 1 upstream.txt >> todo.txt
+          fi
+          sort -uV todo.txt -o todo.txt
+          LATEST=$(tail -n 1 upstream.txt)
+          if [ ! -s todo.txt ]; then
+              echo "nothing new, latest upstream is $LATEST and we already have it"
+              {
+                echo 'versions=[]'
+                echo "latest=$LATEST"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+          fi
+          JSON=$(jq -Rsc 'split("\n") | map(select(length > 0))' < todo.txt)
+          echo "will build: $JSON"
+          {
+            echo "versions=$JSON"
+            echo "latest=$LATEST"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build ${{ matrix.version }}
+    needs: plan
+    if: needs.plan.outputs.versions != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.plan.outputs.versions) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: figure out tags
+        id: tags
+        env:
+          VERSION: ${{ matrix.version }}
+          LATEST:  ${{ needs.plan.outputs.latest }}
+        run: |
+          set -euo pipefail
+          TAGS="${TARGET_IMAGE}:${VERSION}"
+          if [ "$VERSION" = "$LATEST" ]; then
+              TAGS="${TAGS},${TARGET_IMAGE}:latest"
+          fi
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
+          echo "will tag as: $TAGS"
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Containerfile
+          build-args: |
+            LYRION_VERSION=${{ matrix.version }}
+          tags: ${{ steps.tags.outputs.tags }}
+          push: true
+          provenance: false
