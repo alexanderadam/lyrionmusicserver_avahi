@@ -35,11 +35,18 @@ FROM docker.io/lmscommunity/lyrionmusicserver:${LYRION_VERSION}
 # apt-installed binary has to be symlinked into /lms/Bin/<arch>/ where
 # the bundled sox, flac and faad already are. Without that some aac and
 # mp4 streams fall back to the perl transcoding path with no audio.
+#
+# nodejs is for yt-dlp. since late 2025 youtube needs a JS runtime to
+# decipher signed urls for some formats. without it a growing share of
+# videos come back as "Video unavailable" even though they play in the
+# browser. pass --js-runtimes node:/usr/bin/node to yt-dlp (set in the
+# YouTube plugin prefs).
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
     && apt-get update \
     && apt-get install --no-install-recommends -y \
         avahi-daemon avahi-utils dbus libnss-mdns \
         ffmpeg \
+        nodejs \
     && rm -rf /var/lib/apt/lists/* \
     && ARCH="$(dpkg --print-architecture)" \
     && case "$ARCH" in \
