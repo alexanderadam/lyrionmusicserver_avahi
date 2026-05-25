@@ -27,7 +27,14 @@ limited:
 - `avahi-daemon`, `avahi-utils`, `libnss-mdns`
 - `dbus` (avahi talks D-Bus)
 - `ffmpeg`, symlinked into `/lms/Bin/<arch>/` so C-3PO can find it
-- an entrypoint wrapper that starts dbus and avahi before LMS
+- node 22 LTS at `/usr/bin/node`, copied from the official
+  `node:22-bookworm-slim` image. needed by yt-dlp's JavaScript
+  challenge solver. debian bookworm only ships node 18 which yt-dlp
+  rejects as "unsupported", causing YouTube playback to fail with
+  "Signature solving failed" on most videos.
+- an entrypoint wrapper that starts dbus and avahi, waits for both
+  to register on the system bus, and hands off to the upstream
+  start-container
 
 ## Pulling
 
