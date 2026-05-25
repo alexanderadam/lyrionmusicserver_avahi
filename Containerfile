@@ -23,7 +23,39 @@
 #     lyrionmusicserver-avahi:local
 
 ARG LYRION_VERSION=9.1.1
+
+# nodejs is for yt-dlp. since late 2025 youtube needs a JS runtime to
+# decipher signed urls for some formats. without it a growing share of
+# videos come back as "Video unavailable" even though they play in the
+# browser. yt-dlp 2025.11+ requires node 20 or newer, the debian bookworm
+# default nodejs is 18 which yt-dlp rejects with "node-18.x (unsupported)".
+# pull node 22 LTS from the official image instead.
+#
+# 22 is the current LTS line, supported by upstream through april 2027.
+# the upstream image is pinned by tag so rebuilds are reproducible. if
+# upstream is unreachable the build fails loudly which is what we want,
+# silently falling back to debian's old node would put us back where we
+# started.
+FROM docker.io/library/node:22-bookworm-slim AS node-stage
+
 FROM docker.io/lmscommunity/lyrionmusicserver:${LYRION_VERSION}
+
+# copy the node 22 binary and its runtime over. node:22-bookworm-slim
+# ships node statically enough that /usr/local/bin/node plus the include
+# dir is all that's needed at runtime. npm/npx are not needed by yt-dlp
+# so we don't copy /usr/local/lib/node_modules.
+COPY --from=node-stage /usr/local/bin/node /usr/local/bin/node
+
+# the YouTube plugin's default pref points yt-dlp at /usr/bin/node via
+# --js-runtimes node:/usr/bin/node. keep that path working by symlinking
+# to the new node, otherwise we'd silently fall back to apt's node 18 if
+# it ever got installed alongside.
+RUN ln -sf /usr/local/bin/node /usr/bin/node
+
+# build-time sanity check. fail loud and early if node didn't land
+# correctly, or the major version drifted from what yt-dlp needs.
+RUN node --version | grep -E '^v(2[2-9]|[3-9][0-9])\.' \
+    || (echo "node major version mismatch: $(node --version)" >&2 && exit 1)
 
 # The upstream image inherits /etc/apt/apt.conf.d/docker-clean. Its
 # Post-Invoke rm errors out under buildkit for unclear reasons. Remove it
@@ -35,18 +67,11 @@ FROM docker.io/lmscommunity/lyrionmusicserver:${LYRION_VERSION}
 # apt-installed binary has to be symlinked into /lms/Bin/<arch>/ where
 # the bundled sox, flac and faad already are. Without that some aac and
 # mp4 streams fall back to the perl transcoding path with no audio.
-#
-# nodejs is for yt-dlp. since late 2025 youtube needs a JS runtime to
-# decipher signed urls for some formats. without it a growing share of
-# videos come back as "Video unavailable" even though they play in the
-# browser. pass --js-runtimes node:/usr/bin/node to yt-dlp (set in the
-# YouTube plugin prefs).
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
     && apt-get update \
     && apt-get install --no-install-recommends -y \
         avahi-daemon avahi-utils dbus libnss-mdns \
         ffmpeg \
-        nodejs \
     && rm -rf /var/lib/apt/lists/* \
     && ARCH="$(dpkg --print-architecture)" \
     && case "$ARCH" in \
